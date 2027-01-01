@@ -1,0 +1,5 @@
+subscribers.json
+subscribers.json.tmp
+__pycache__/
+*.pyc
+.env
