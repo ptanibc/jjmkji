@@ -806,13 +806,26 @@ class Bot:
     def forward_raw(self, body):
         if not self.forward_url:
             return
+        # Cloudflare blocks the default "Python-urllib" user agent (error 1010),
+        # so present ourselves the way Telegram's webhook does.
         req = urllib.request.Request(
             self.forward_url, data=body,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "TelegramBot (like TwitterBot)"},
         )
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
-                r.read()
+                out = r.read()
+            # a webhook may answer with a Bot API call in the response body
+            try:
+                call = json.loads(out.decode("utf-8")) if out else {}
+            except Exception:
+                call = {}
+            if isinstance(call, dict) and call.get("method"):
+                method = call.pop("method")
+                res = self.api_call(method, **call)
+                if not res.get("ok"):
+                    self.log("[bridge] inline reply failed:", res.get("description"))
         except urllib.error.HTTPError as e:
             self.log("[bridge] forward got HTTP", e.code)
         except Exception as e:
