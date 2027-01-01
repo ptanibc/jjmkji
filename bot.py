@@ -11,6 +11,7 @@
 Environment variables:
   BOT_TOKEN   required — token from @BotFather
   ADMIN_IDS   optional — comma-separated admin IDs (default: 5784080317)
+  PORT        optional — tiny HTTP port for PaaS health checks (default: 3000)
 
 Python 3.7+ standard library only — no dependencies.
 """
@@ -19,9 +20,11 @@ import html
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ─────────────────────────── CONFIG ──────────────────────────────────────────
 
@@ -193,6 +196,30 @@ def handle_update(upd):
     reply(chat_id, DEAD_REPLY)
 
 
+# ── tiny web port (for PaaS health checks) ──────────────────────────────────
+
+
+def start_web_port():
+    """Answer HTTP 200 on PORT so hosting platforms see the app as running."""
+    port = int(os.environ.get("PORT", "3000"))
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"Bot is running\n")
+
+        def log_message(self, *args):  # silence request logging
+            pass
+
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        print(f"🌐 Health check port: {port}")
+    except Exception as e:
+        print("Web port not started:", e)
+
+
 # ── main loop ────────────────────────────────────────────────────────────────
 
 
@@ -211,6 +238,7 @@ def main():
 
     if ADMIN_IDS:
         print("👑 Admins:", ", ".join(str(a) for a in sorted(ADMIN_IDS)))
+    start_web_port()
     print("▶️  Bot is running — press Ctrl+C to stop.\n")
 
     offset = 0
