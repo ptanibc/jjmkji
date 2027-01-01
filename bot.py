@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""Telegram dead-bot redirect + button admin panel + DM backup.
+"""Telegram dead-bot redirect + button admin panel + DM backup — multi-bot.
 
-• Any message from anyone except the admin → fixed reply:
-    💀 This bot is dead.
-    ➡️ Try this bot now: @Filterxguru_bot
+• Runs one OR MORE bots side by side in a single process (same code, same
+  admins). Every bot does exactly the same job.
+• Any message from anyone except the admin → a random funny "this bot is
+  dead" reply (a different one each time) pointing to @Filterxguru_bot.
 • Admin panel (send /start): 📢 Broadcast · 👥 Users · 💾 Backup
   - Broadcast: send a message, then confirm ✅ Send / 📌 Send+Pin / ❌ Cancel
-    ("Send+Pin" also pins the broadcast inside every user's chat)
+    ("Send+Pin" pins the broadcast inside every user's chat)
   - Users: user list with ◀️ ▶️ page buttons
   - Backup: merged user data as users_backup.json in the admin's DM —
-    exactly ONE file stays (the old one is deleted). Auto-backup runs on
-    every new user; on startup the bot restores users from that backup
-    (container filesystems are wiped on redeploy).
+    exactly ONE file stays (the old one is deleted) and it is NOT pinned.
+    Auto-backup runs on every new user; on startup each bot restores its
+    users from its latest backup (container filesystems are wiped on
+    redeploy). The pointer to the latest backup is kept in the admin-only
+    /backup command's description, so no pin is needed.
 
 Environment variables:
-  BOT_TOKEN   required — token from @BotFather
-  ADMIN_IDS   optional — comma-separated admin IDs (default: 5784080317)
-  PORT        optional — tiny HTTP port for PaaS health checks (default: 3000)
+  BOT_TOKEN    required — token of the first bot (from @BotFather)
+  BOT_TOKEN_2  optional — token of a second bot (BOT_TOKEN_3 … also work)
+  BOT_TOKENS   optional — extra tokens, comma-separated
+  ADMIN_IDS    optional — comma-separated admin IDs (default: 5784080317)
+  PORT         optional — tiny HTTP port for PaaS health checks (default: 3000)
 
 Python 3.7+ standard library only — no dependencies.
 """
@@ -24,6 +29,8 @@ Python 3.7+ standard library only — no dependencies.
 import html
 import json
 import os
+import random
+import re
 import sys
 import threading
 import time
@@ -33,7 +40,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ─────────────────────────── CONFIG ──────────────────────────────────────────
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+
+def _collect_tokens():
+    tokens = []
+    for key in ["BOT_TOKEN"] + [f"BOT_TOKEN_{i}" for i in range(2, 11)]:
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            tokens.append(val)
+    for val in (os.environ.get("BOT_TOKENS") or "").split(","):
+        val = val.strip()
+        if val:
+            tokens.append(val)
+    seen, unique = set(), []
+    for t in tokens:
+        if t not in seen:
+            seen.add(t)
+            unique.append(t)
+    return unique
+
+
+BOT_TOKENS = _collect_tokens()
 
 # Admin user IDs (comma-separated). Env var ADMIN_IDS overrides this default.
 _DEFAULT_ADMIN_IDS = "5784080317"
@@ -46,273 +72,56 @@ ADMIN_IDS = {
     if x.strip()
 }
 
-# Fixed reply for every non-admin message
-DEAD_REPLY = "💀 This bot is dead.\n➡️ Try this bot now: @Filterxguru_bot"
+NEW_BOT = "@Filterxguru_bot"
+
+# Funny "this bot is dead" replies — one is picked at random every time
+# (never the same one twice in a row for the same user).
+DEAD_REPLIES = [
+    "💀 Ye bot mar chuka hai. RIP 🪦\n➡️ Naya wala zinda hai: {bot}",
+    "⚰️ Bhai yahan ab koi nahi rehta… sirf bhoot 👻\n➡️ Asli party yahan hai: {bot}",
+    "🪦 Is bot ki aatma ko shanti mile 🙏\n➡️ Uska reincarnation: {bot}",
+    "😵 Bot ne duniya chhod di, filmein nahi chhodi!\n➡️ Filmein yahan milengi: {bot}",
+    "📵 Aap jis bot ko message kar rahe hain, wo is duniya me nahi hai.\n➡️ Kripya yahan try karein: {bot}",
+    "🧟 Main zombie bot hoon, sirf 'dead' bolna aata hai 🧠\n➡️ Zinda bot: {bot}",
+    "💤 Bot so gaya… hamesha ke liye 😴\n➡️ Jaaga hua bot: {bot}",
+    "🚑 Doctor ne jawab de diya, bot nahi bacha 🩺\n➡️ Healthy wala bot: {bot}",
+    "👻 Boo! Ye bot ab bhoot ban chuka hai\n➡️ Insaano wala bot: {bot}",
+    "🔌 Bot ka plug nikal gaya aur wapas nahi laga ⚡\n➡️ Chalu bot: {bot}",
+    "🕯️ Do minute ka maun rakhiye… bot ab nahi raha\n➡️ Ab yahan chaliye: {bot}",
+    "🏚️ Ye ghar khaali ho chuka hai, naye ghar me shift ho gaye 🚚\n➡️ Naya pata: {bot}",
+    "🦕 Ye bot dinosaur ki tarah extinct ho gaya 🌋\n➡️ Latest model: {bot}",
+    "📴 Switched off. Forever. No recharge possible 😅\n➡️ Full charge wala bot: {bot}",
+    "🙈 Kitna bhi message karo, murda wapas nahi aata bhai\n➡️ Zinda bot: {bot}",
+    "🥀 Kabhi yahan bhi raunak thi… ab sirf dead pixels hain\n➡️ Raunak yahan hai: {bot}",
+    "💀 Error 404: Bot ki zindagi not found\n➡️ Working bot: {bot}",
+    "🐢 Itna late aaye ki bot hi chal basa 😂\n➡️ Jaldi jaao yahan: {bot}",
+    "🎬 The End. Is bot ki picture khatam ho gayi 🍿\n➡️ Sequel yahan chal raha hai: {bot}",
+    "🪦 Here lies this bot. Ab sirf memories baaki hain 😢\n➡️ Nayi memories yahan banao: {bot}",
+    "☠️ Bot ne retirement le li, pension bhi nahi maangi\n➡️ Naya employee: {bot}",
+    "🧹 Yahan safai ho chuki hai, sab shift ho gaya\n➡️ Saman yahan mila: {bot}",
+    "📞 Aapka call is samay uplabdh nahi hai… kabhi bhi nahi 😜\n➡️ Yahan try karein: {bot}",
+    "🦴 Bot ki sirf haddiyan bachi hain 🐕\n➡️ Puri body yahan hai: {bot}",
+    "🌚 Is bot ka sooraj doob gaya\n➡️ Naya savera: {bot}",
+    "🚪 Dukaan band ho gayi, shutter down 🔒\n➡️ Nayi dukaan: {bot}",
+    "😇 Bot upar chala gaya, swarg me movies dekh raha hai\n➡️ Aap yahan dekho: {bot}",
+    "🤖💥 Bot phat gaya. Tukde bhi nahi mile\n➡️ Naya bot: {bot}",
+    "🐓 Murgi pehle aayi ya anda, pata nahi… par bot pakka chala gaya\n➡️ Yahan jao: {bot}",
+    "📜 Vasiyat me likha tha: 'Sabko yahan bhej dena' 👇\n➡️ {bot}",
+]
 
 USERS_FILE = os.environ.get("USERS_FILE", "users.json")
 BACKUP_FILENAME = "users_backup.json"
 PAGE_SIZE = 50       # users shown per page
 POLL_TIMEOUT = 25    # seconds to long-poll for updates
-SEND_DELAY = 0.05     # ~20 msgs/sec, safely under Telegram's 30/sec limit
+SEND_DELAY = 0.05    # ~20 msgs/sec, safely under Telegram's 30/sec limit
 
-API = "https://api.telegram.org/bot" + BOT_TOKEN
-
-# admin chats waiting for the message to broadcast
-PENDING_BROADCAST = set()
-# admin chats with a staged broadcast awaiting ✅/📌/❌:
-# chat_id -> {"prompt_id", "message_id", "from_chat_id"}
-PENDING_CONFIRM = {}
+REF_RE = re.compile(r"ref:(\S+)")
 
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def api_call(method, **params):
-    """POST a Bot API call and return the parsed JSON dict (ok/result/...)."""
-    req = urllib.request.Request(
-        API + "/" + method,
-        data=json.dumps(params).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=POLL_TIMEOUT + 20) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as err:  # 4xx/5xx carry a JSON body
-        try:
-            return json.loads(err.read().decode("utf-8"))
-        except Exception:
-            return {"ok": False, "description": str(err)}
-
-
-def deliver(method, **params):
-    """API call with one automatic retry when Telegram asks us to slow down."""
-    res = {}
-    for attempt in (0, 1):
-        res = api_call(method, **params)
-        if res.get("ok"):
-            return res
-        wait = (res.get("parameters") or {}).get("retry_after")
-        if wait is not None and attempt == 0:
-            time.sleep(int(wait) + 1)
-            continue
-        return res
-    return res
-
-
 def esc(s):
     return html.escape(str(s), quote=False)
-
-
-def reply(chat_id, text, markup=None):
-    return api_call(
-        "sendMessage",
-        chat_id=chat_id,
-        text=text,
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-        **({"reply_markup": markup} if markup else {}),
-    )
-
-
-def edit_msg(chat_id, message_id, text, markup=None):
-    return api_call(
-        "editMessageText",
-        chat_id=chat_id,
-        message_id=message_id,
-        text=text,
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-        **({"reply_markup": markup} if markup else {}),
-    )
-
-
-# ── user tracking ────────────────────────────────────────────────────────────
-
-
-def load_users():
-    """users.json → {user_id: {"name":…, "username":…, "first_seen":…}}"""
-    try:
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-    if isinstance(data, dict):
-        items = data.items()
-    elif isinstance(data, list):  # legacy format: plain list of IDs
-        items = ((x.get("id"), x) if isinstance(x, dict) else (x, {}) for x in data)
-    else:
-        return {}
-
-    users = {}
-    for uid, info in items:
-        try:
-            users[int(uid)] = info if isinstance(info, dict) else {}
-        except (TypeError, ValueError):
-            continue
-    return users
-
-
-def save_users(users):
-    tmp = USERS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(users, f)
-    os.replace(tmp, USERS_FILE)
-
-
-def track_user(chat_id, sender):
-    """Remember anyone (except the admin) who messages the bot — once."""
-    users = load_users()
-    if chat_id in users:
-        return
-    users[chat_id] = {
-        "name": sender.get("first_name") or "",
-        "username": sender.get("username") or "",
-        "first_seen": time.strftime("%Y-%m-%d"),
-    }
-    save_users(users)
-    print(f"[user] {chat_id} ({sender.get('username') or sender.get('first_name') or '?'})")
-    run_backup(reason="new user")
-
-
-# ── admin panel (buttons) ───────────────────────────────────────────────────
-
-
-def panel_text():
-    return (
-        "👑 <b>Admin Panel</b>\n\n"
-        f"👥 Total users: <b>{len(load_users())}</b>\n\n"
-        "Choose an option below:"
-    )
-
-
-def panel_markup():
-    return {"inline_keyboard": [
-        [{"text": "📢 Broadcast", "callback_data": "broadcast"}],
-        [
-            {"text": "👥 Users", "callback_data": "stats:1"},
-            {"text": "💾 Backup", "callback_data": "backup"},
-        ],
-    ]}
-
-
-def send_panel(chat_id):
-    return reply(chat_id, panel_text(), markup=panel_markup())
-
-
-def broadcast_prompt_text():
-    return (
-        "📢 <b>Broadcast mode ON</b>\n\n"
-        f"Now send me any message (text / photo / video / file) — "
-        f"it will be delivered to all <b>{len(load_users())}</b> users."
-    )
-
-
-def cancel_markup():
-    return {"inline_keyboard": [[
-        {"text": "❌ Cancel", "callback_data": "cancel"},
-    ]]}
-
-
-def stats_view(page=1):
-    """Build stats text → (text, page, pages)."""
-    users = load_users()
-    total = len(users)
-    if not total:
-        return "👥 Users: <b>0</b>", 1, 1
-    pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
-    page = max(1, min(page, pages))
-    entries = sorted(users.items())
-    start = (page - 1) * PAGE_SIZE
-    chunk = entries[start:start + PAGE_SIZE]
-    lines = [f"👥 <b>Users</b> — Total: <b>{total}</b>   (page {page}/{pages})", ""]
-    for i, (uid, info) in enumerate(chunk, start=start + 1):
-        name = esc(info.get("name") or "?")
-        uname = f" @{esc(info['username'])}" if info.get("username") else ""
-        lines.append(f"{i}. <code>{uid}</code> — {name}{uname}")
-    return "\n".join(lines), page, pages
-
-
-def stats_markup(page, pages):
-    row = []
-    if page > 1:
-        row.append({"text": "◀️ Prev", "callback_data": f"stats:{page - 1}"})
-    if page < pages:
-        row.append({"text": "▶️ Next", "callback_data": f"stats:{page + 1}"})
-    keyboard = []
-    if row:
-        keyboard.append(row)
-    keyboard.append([{"text": "🏠 Admin Panel", "callback_data": "panel"}])
-    return {"inline_keyboard": keyboard}
-
-
-# ── backup (merged data as ONE pinned file in the admin's DM) ───────────────
-
-
-def send_document_json(chat_id, filename, payload, caption=""):
-    """Upload a JSON payload as a document (multipart/form-data)."""
-    boundary = "b0tBouNdArY" + str(time.time_ns())
-    content = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
-    body = b""
-    for name, value in (("chat_id", str(chat_id)), ("caption", caption)):
-        if not value:
-            continue
-        body += (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-            f"{value}\r\n"
-        ).encode("utf-8")
-    body += (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'
-        f"Content-Type: application/json\r\n\r\n"
-    ).encode("utf-8") + content + b"\r\n"
-    body += f"--{boundary}--\r\n".encode("utf-8")
-
-    req = urllib.request.Request(
-        API + "/sendDocument",
-        data=body,
-        headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as err:
-        try:
-            return json.loads(err.read().decode("utf-8"))
-        except Exception:
-            return {"ok": False, "description": str(err)}
-
-
-def download_json(file_id):
-    """Download a bot file and parse it as JSON (returns {} on any failure)."""
-    if not file_id:
-        return {}
-    res = api_call("getFile", file_id=file_id)
-    if not res.get("ok"):
-        return {}
-    path = (res.get("result") or {}).get("file_path", "")
-    url = "https://api.telegram.org/file/bot" + BOT_TOKEN + "/" + path
-    try:
-        with urllib.request.urlopen(url, timeout=60) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except Exception as e:
-        print("[backup] download failed:", e)
-        return {}
-
-
-def get_pinned_backup(admin_chat_id):
-    """Return (message_id, data) of the pinned users_backup.json, or (None, {})."""
-    res = api_call("getChat", chat_id=admin_chat_id)
-    if not res.get("ok"):
-        return None, {}
-    pin = (res.get("result") or {}).get("pinned_message") or {}
-    doc = pin.get("document") or {}
-    if doc.get("file_name") != BACKUP_FILENAME:
-        return None, {}          # not our backup — don't touch it
-    data = download_json(doc.get("file_id"))
-    if not isinstance(data, dict):
-        data = {}
-    return pin.get("message_id"), data
 
 
 def merge_users(*sources):
@@ -331,246 +140,596 @@ def merge_users(*sources):
     return merged
 
 
-def run_backup(reason=""):
-    """Merge pinned backup + current users → ONE file in each admin's DM."""
-    if not ADMIN_IDS:
-        return
-    current = load_users()
-    for admin in sorted(ADMIN_IDS):
-        old_msg_id, old_data = get_pinned_backup(admin)
-        merged = merge_users(old_data, current)
-        caption = f"💾 Users backup — {len(merged)} user(s)" + (f" · {reason}" if reason else "")
-        res = send_document_json(admin, BACKUP_FILENAME, merged, caption)
-        if not res.get("ok"):
-            print(f"[backup] failed for {admin}: {res.get('description')}")
-            continue
-        new_msg = (res.get("result") or {}).get("message_id")
-        if new_msg:
-            pin = api_call("pinChatMessage", chat_id=admin, message_id=new_msg,
-                           disable_notification=True)
-            if not pin.get("ok"):
-                print("[backup] pin failed:", pin.get("description"))
-        if old_msg_id and old_msg_id != new_msg:
-            api_call("deleteMessage", chat_id=admin, message_id=old_msg_id)
-        print(f"[backup] {admin}: {len(merged)} user(s) ({reason or 'auto'})")
+class Bot:
+    """One Telegram bot. Several of these run side by side."""
 
+    def __init__(self, token, users_file):
+        self.token = token
+        self.api = "https://api.telegram.org/bot" + token
+        self.users_file = users_file
+        self.username = "?"
+        self.lock = threading.RLock()
+        # admin chats waiting for the message to broadcast
+        self.pending_broadcast = set()
+        # admin chats with a staged broadcast awaiting ✅/📌/❌
+        self.pending_confirm = {}
+        # chat_id -> index of the last dead reply sent (avoid repeats)
+        self.last_dead = {}
 
-def restore_from_backup():
-    """On startup, bring back users from the pinned backup (redeploys wipe data)."""
-    if not ADMIN_IDS:
-        return
-    _, old = get_pinned_backup(sorted(ADMIN_IDS)[0])
-    if not old:
-        return
-    merged = merge_users(old, load_users())
-    if merged != load_users():
-        save_users(merged)
-        print(f"[backup] restored {len(merged)} user(s) from pinned backup")
+    def log(self, *args):
+        print(f"[@{self.username}]", *args, flush=True)
 
+    # ── Bot API ─────────────────────────────────────────────────────────────
 
-# ── broadcast ────────────────────────────────────────────────────────────────
-
-
-def stage_confirm(chat_id, from_chat_id, message_id):
-    """Ask the admin: ✅ Send / 📌 Send+Pin / ❌ Cancel."""
-    old = PENDING_CONFIRM.get(chat_id)
-    if old and old.get("prompt_id"):
-        # retire the previous prompt so it can't be confirmed later
-        edit_msg(chat_id, old["prompt_id"], "⚠️ Replaced by a newer message.")
-    total = len(load_users())
-    text = (
-        "📢 <b>Ready to broadcast</b>\n\n"
-        f"Send to <b>{total}</b> user(s)?\n\n"
-        "Choose how to send:"
-    )
-    markup = {"inline_keyboard": [
-        [{"text": "✅ Send", "callback_data": "bc_send"}],
-        [{"text": "📌 Send + Pin", "callback_data": "bc_pin"}],
-        [{"text": "❌ Cancel", "callback_data": "bc_cancel"}],
-    ]}
-    res = reply(chat_id, text, markup=markup)
-    PENDING_CONFIRM[chat_id] = {
-        "prompt_id": (res.get("result") or {}).get("message_id"),
-        "message_id": message_id,
-        "from_chat_id": from_chat_id,
-    }
-
-
-def broadcast_message(admin_chat_id, message_id, pin=False):
-    """Copy one of the admin's messages to every user, then report + panel."""
-    users = load_users()
-    if not users:
-        reply(admin_chat_id, "Nobody to send to yet. 🙂")
-        send_panel(admin_chat_id)
-        return
-
-    sent = pinned = removed = failed = 0
-    for uid in sorted(users.keys()):
-        res = deliver(
-            "copyMessage",
-            chat_id=uid,
-            from_chat_id=admin_chat_id,
-            message_id=message_id,
+    def api_call(self, method, **params):
+        """POST a Bot API call and return the parsed JSON dict."""
+        req = urllib.request.Request(
+            self.api + "/" + method,
+            data=json.dumps(params).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
         )
-        if res.get("ok"):
-            sent += 1
-            if pin:
-                new_id = (res.get("result") or {}).get("message_id")
-                if new_id and api_call("pinChatMessage", chat_id=uid,
-                                       message_id=new_id,
-                                       disable_notification=True).get("ok"):
-                    pinned += 1
-        else:
-            desc = (res.get("description") or "").lower()
-            if any(k in desc for k in ("blocked", "chat not found", "deactivated",
-                                       "initiated", "kicked")):
-                users.pop(uid, None)   # unreachable user — drop them
-                removed += 1
-            else:
-                failed += 1
-        time.sleep(SEND_DELAY)
-
-    if removed:
-        save_users(users)
-    report = f"📢 Broadcast sent to <b>{sent}</b> user(s)."
-    if pin:
-        report += f"\n📌 Pinned in <b>{pinned}</b> chat(s)."
-    if failed:
-        report += f"\n⚠️ {failed} failed (kept for next time)."
-    if removed:
-        report += f"\n🗑 Removed {removed} user(s) who blocked the bot."
-    reply(admin_chat_id, report)
-    send_panel(admin_chat_id)
-    print(f"[broadcast] sent={sent} pinned={pinned} failed={failed} removed={removed}")
-
-
-# ── message / callback handling ──────────────────────────────────────────────
-
-
-def handle_callback(cbq):
-    """Button presses from the admin panel."""
-    data = cbq.get("data") or ""
-    msg = cbq.get("message") or {}
-    chat_id = msg.get("chat", {}).get("id")
-    message_id = msg.get("message_id")
-    user_id = cbq.get("from", {}).get("id")
-
-    if user_id not in ADMIN_IDS or chat_id is None:
-        api_call("answerCallbackQuery", callback_query_id=cbq.get("id", ""),
-                 text="Admin only 🔒")
-        return
-    toast = "✅ Backup sent to DM" if data == "backup" else ""
-    api_call("answerCallbackQuery", callback_query_id=cbq.get("id", ""),
-             **({"text": toast} if toast else {}))
-
-    if data == "broadcast":
-        PENDING_BROADCAST.add(chat_id)
-        edit_msg(chat_id, message_id, broadcast_prompt_text(), cancel_markup())
-
-    elif data == "cancel":
-        PENDING_BROADCAST.discard(chat_id)
-        edit_msg(chat_id, message_id, panel_text(), panel_markup())
-
-    elif data == "panel":
-        PENDING_BROADCAST.discard(chat_id)
-        edit_msg(chat_id, message_id, panel_text(), panel_markup())
-
-    elif data == "backup":
-        run_backup(reason="manual")
-
-    elif data.startswith("stats:"):
         try:
-            page = int(data.split(":", 1)[1])
-        except ValueError:
-            page = 1
-        text, page, pages = stats_view(page)
-        edit_msg(chat_id, message_id, text, stats_markup(page, pages))
+            with urllib.request.urlopen(req, timeout=POLL_TIMEOUT + 20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:  # 4xx/5xx carry a JSON body
+            try:
+                return json.loads(err.read().decode("utf-8"))
+            except Exception:
+                return {"ok": False, "description": str(err)}
+        except Exception as err:
+            return {"ok": False, "description": str(err)}
 
-    elif data == "bc_send":
-        info = PENDING_CONFIRM.pop(chat_id, None)
-        if info:
-            if info.get("prompt_id"):
-                api_call("deleteMessage", chat_id=chat_id, message_id=info["prompt_id"])
-            broadcast_message(chat_id, info["message_id"], pin=False)
+    def deliver(self, method, **params):
+        """API call with one automatic retry when Telegram asks us to slow down."""
+        res = {}
+        for attempt in (0, 1):
+            res = self.api_call(method, **params)
+            if res.get("ok"):
+                return res
+            wait = (res.get("parameters") or {}).get("retry_after")
+            if wait is not None and attempt == 0:
+                time.sleep(int(wait) + 1)
+                continue
+            return res
+        return res
 
-    elif data == "bc_pin":
-        info = PENDING_CONFIRM.pop(chat_id, None)
-        if info:
-            if info.get("prompt_id"):
-                api_call("deleteMessage", chat_id=chat_id, message_id=info["prompt_id"])
-            broadcast_message(chat_id, info["message_id"], pin=True)
+    def reply(self, chat_id, text, markup=None):
+        return self.api_call(
+            "sendMessage",
+            chat_id=chat_id,
+            text=text,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            **({"reply_markup": markup} if markup else {}),
+        )
 
-    elif data == "bc_cancel":
-        info = PENDING_CONFIRM.pop(chat_id, None)
-        if info:
-            edit_msg(chat_id, info.get("prompt_id"), "❌ Broadcast cancelled.")
+    def edit_msg(self, chat_id, message_id, text, markup=None):
+        return self.api_call(
+            "editMessageText",
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            **({"reply_markup": markup} if markup else {}),
+        )
 
+    # ── dead reply ──────────────────────────────────────────────────────────
 
-def handle_update(upd):
-    if "callback_query" in upd:
-        handle_callback(upd["callback_query"])
-        return
+    def dead_reply_text(self, chat_id):
+        choices = list(range(len(DEAD_REPLIES)))
+        last = self.last_dead.get(chat_id)
+        if last is not None and len(choices) > 1:
+            choices.remove(last)
+        idx = random.choice(choices)
+        self.last_dead[chat_id] = idx
+        return esc(DEAD_REPLIES[idx].format(bot=NEW_BOT))
 
-    msg = upd.get("message")
-    if not msg:
-        return
-    chat = msg.get("chat", {})
-    chat_id = chat.get("id")
-    sender = msg.get("from", {})
-    user_id = sender.get("id")
-    if chat_id is None or user_id is None:
-        return
+    # ── user tracking ───────────────────────────────────────────────────────
 
-    # ── admin ──
-    if user_id in ADMIN_IDS:
-        text = (msg.get("text") or msg.get("caption") or "").strip()
-        cmd, arg = "", ""
-        if text.startswith("/"):
-            parts = text.split(maxsplit=1)
-            cmd = parts[0].split("@", 1)[0].lower()
-            arg = parts[1].strip() if len(parts) > 1 else ""
+    def load_users(self):
+        """users file → {user_id: {"name":…, "username":…, "first_seen":…}}"""
+        try:
+            with open(self.users_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
 
-        if cmd in ("/start", "/panel"):
-            send_panel(chat_id)
+        if isinstance(data, dict):
+            items = data.items()
+        elif isinstance(data, list):  # legacy format: plain list of IDs
+            items = ((x.get("id"), x) if isinstance(x, dict) else (x, {}) for x in data)
+        else:
+            return {}
+
+        users = {}
+        for uid, info in items:
+            try:
+                users[int(uid)] = info if isinstance(info, dict) else {}
+            except (TypeError, ValueError):
+                continue
+        return users
+
+    def save_users(self, users):
+        with self.lock:
+            tmp = self.users_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(users, f)
+            os.replace(tmp, self.users_file)
+
+    def track_user(self, chat_id, sender):
+        """Remember anyone (except the admin) who messages the bot — once."""
+        with self.lock:
+            users = self.load_users()
+            if chat_id in users:
+                return
+            users[chat_id] = {
+                "name": sender.get("first_name") or "",
+                "username": sender.get("username") or "",
+                "first_seen": time.strftime("%Y-%m-%d"),
+            }
+            self.save_users(users)
+        self.log(f"[user] {chat_id} ({sender.get('username') or sender.get('first_name') or '?'})")
+        threading.Thread(target=self.run_backup, kwargs={"reason": "new user"},
+                         daemon=True).start()
+
+    # ── admin panel (buttons) ───────────────────────────────────────────────
+
+    def panel_text(self):
+        return (
+            "👑 <b>Admin Panel</b>\n\n"
+            f"🤖 Bot: @{esc(self.username)}\n"
+            f"👥 Total users: <b>{len(self.load_users())}</b>\n\n"
+            "Choose an option below:"
+        )
+
+    @staticmethod
+    def panel_markup():
+        return {"inline_keyboard": [
+            [{"text": "📢 Broadcast", "callback_data": "broadcast"}],
+            [
+                {"text": "👥 Users", "callback_data": "stats:1"},
+                {"text": "💾 Backup", "callback_data": "backup"},
+            ],
+        ]}
+
+    def send_panel(self, chat_id):
+        return self.reply(chat_id, self.panel_text(), markup=self.panel_markup())
+
+    def broadcast_prompt_text(self):
+        return (
+            "📢 <b>Broadcast mode ON</b>\n\n"
+            f"Now send me any message (text / photo / video / file) — "
+            f"it will be delivered to all <b>{len(self.load_users())}</b> users."
+        )
+
+    @staticmethod
+    def cancel_markup():
+        return {"inline_keyboard": [[
+            {"text": "❌ Cancel", "callback_data": "cancel"},
+        ]]}
+
+    def stats_view(self, page=1):
+        """Build stats text → (text, page, pages)."""
+        users = self.load_users()
+        total = len(users)
+        if not total:
+            return "👥 Users: <b>0</b>", 1, 1
+        pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+        page = max(1, min(page, pages))
+        entries = sorted(users.items())
+        start = (page - 1) * PAGE_SIZE
+        chunk = entries[start:start + PAGE_SIZE]
+        lines = [f"👥 <b>Users</b> — Total: <b>{total}</b>   (page {page}/{pages})", ""]
+        for i, (uid, info) in enumerate(chunk, start=start + 1):
+            name = esc(info.get("name") or "?")
+            uname = f" @{esc(info['username'])}" if info.get("username") else ""
+            lines.append(f"{i}. <code>{uid}</code> — {name}{uname}")
+        return "\n".join(lines), page, pages
+
+    @staticmethod
+    def stats_markup(page, pages):
+        row = []
+        if page > 1:
+            row.append({"text": "◀️ Prev", "callback_data": f"stats:{page - 1}"})
+        if page < pages:
+            row.append({"text": "▶️ Next", "callback_data": f"stats:{page + 1}"})
+        keyboard = []
+        if row:
+            keyboard.append(row)
+        keyboard.append([{"text": "🏠 Admin Panel", "callback_data": "panel"}])
+        return {"inline_keyboard": keyboard}
+
+    # ── backup (ONE unpinned file in the admin's DM) ────────────────────────
+
+    def send_document_json(self, chat_id, filename, payload, caption=""):
+        """Upload a JSON payload as a document (multipart/form-data)."""
+        boundary = "b0tBouNdArY" + str(time.time_ns())
+        content = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+        body = b""
+        for name, value in (("chat_id", str(chat_id)), ("caption", caption),
+                            ("disable_notification", "true")):
+            if not value:
+                continue
+            body += (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        body += (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+            f"Content-Type: application/json\r\n\r\n"
+        ).encode("utf-8") + content + b"\r\n"
+        body += f"--{boundary}--\r\n".encode("utf-8")
+
+        req = urllib.request.Request(
+            self.api + "/sendDocument",
+            data=body,
+            headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            try:
+                return json.loads(err.read().decode("utf-8"))
+            except Exception:
+                return {"ok": False, "description": str(err)}
+        except Exception as err:
+            return {"ok": False, "description": str(err)}
+
+    def download_json(self, file_id):
+        """Download a bot file and parse it as JSON (returns {} on any failure)."""
+        if not file_id:
+            return {}
+        res = self.api_call("getFile", file_id=file_id)
+        if not res.get("ok"):
+            return {}
+        path = (res.get("result") or {}).get("file_path", "")
+        url = "https://api.telegram.org/file/bot" + self.token + "/" + path
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                data = json.loads(r.read().decode("utf-8"))
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            self.log("[backup] download failed:", e)
+            return {}
+
+    # The pointer to the latest backup (file_id + message_id) is stored in the
+    # description of an admin-only "/backup" command — it survives redeploys
+    # and needs no pinned message.
+
+    def get_backup_ref(self, admin):
+        res = self.api_call("getMyCommands",
+                            scope={"type": "chat", "chat_id": admin})
+        for c in (res.get("result") or []):
+            if c.get("command") == "backup":
+                m = REF_RE.search(c.get("description") or "")
+                if m:
+                    file_id, _, msg_id = m.group(1).rpartition(":")
+                    try:
+                        return file_id, int(msg_id)
+                    except ValueError:
+                        return m.group(1), None
+        return None, None
+
+    def set_backup_ref(self, admin, file_id, msg_id):
+        desc = f"💾 Backup now · ref:{file_id}:{msg_id}"
+        res = self.api_call(
+            "setMyCommands",
+            commands=[
+                {"command": "start", "description": "👑 Admin panel"},
+                {"command": "backup", "description": desc[:256]},
+            ],
+            scope={"type": "chat", "chat_id": admin},
+        )
+        if not res.get("ok"):
+            self.log("[backup] could not save backup ref:", res.get("description"))
+
+    def get_legacy_pinned_backup(self, admin):
+        """Old versions pinned the backup — read it once so nothing is lost."""
+        res = self.api_call("getChat", chat_id=admin)
+        if not res.get("ok"):
+            return None, {}
+        pin = (res.get("result") or {}).get("pinned_message") or {}
+        doc = pin.get("document") or {}
+        if doc.get("file_name") != BACKUP_FILENAME:
+            return None, {}          # not our backup — don't touch it
+        return pin.get("message_id"), self.download_json(doc.get("file_id"))
+
+    def get_latest_backup(self, admin):
+        """Return (message_id, data, legacy_pinned) of the latest backup."""
+        file_id, msg_id = self.get_backup_ref(admin)
+        if file_id:
+            return msg_id, self.download_json(file_id), False
+        msg_id, data = self.get_legacy_pinned_backup(admin)
+        return msg_id, data, bool(msg_id)
+
+    def run_backup(self, reason=""):
+        """Merge latest backup + current users → ONE unpinned file per admin DM."""
+        if not ADMIN_IDS:
+            return
+        with self.lock:
+            current = self.load_users()
+            for admin in sorted(ADMIN_IDS):
+                old_msg_id, old_data, legacy = self.get_latest_backup(admin)
+                merged = merge_users(old_data, current)
+                caption = (f"💾 Users backup (@{self.username}) — {len(merged)} user(s)"
+                           + (f" · {reason}" if reason else ""))
+                res = self.send_document_json(admin, BACKUP_FILENAME, merged, caption)
+                if not res.get("ok"):
+                    self.log(f"[backup] failed for {admin}: {res.get('description')}")
+                    continue
+                result = res.get("result") or {}
+                new_msg = result.get("message_id")
+                new_file = (result.get("document") or {}).get("file_id")
+                if new_file and new_msg:
+                    self.set_backup_ref(admin, new_file, new_msg)
+                if old_msg_id and old_msg_id != new_msg:
+                    if legacy:
+                        self.api_call("unpinChatMessage", chat_id=admin,
+                                      message_id=old_msg_id)
+                    self.api_call("deleteMessage", chat_id=admin, message_id=old_msg_id)
+                if merged != current:
+                    self.save_users(merge_users(merged, self.load_users()))
+                self.log(f"[backup] {admin}: {len(merged)} user(s) ({reason or 'auto'})")
+
+    def restore_from_backup(self):
+        """On startup, bring back users from the latest backup (redeploys wipe data)."""
+        if not ADMIN_IDS:
+            return
+        _, old, legacy = self.get_latest_backup(sorted(ADMIN_IDS)[0])
+        if old:
+            merged = merge_users(old, self.load_users())
+            if merged != self.load_users():
+                self.save_users(merged)
+                self.log(f"[backup] restored {len(merged)} user(s) from backup")
+        if legacy:
+            # move the old pinned backup to the new unpinned system right away
+            self.run_backup(reason="migrated, unpinned")
+
+    # ── broadcast ───────────────────────────────────────────────────────────
+
+    def stage_confirm(self, chat_id, from_chat_id, message_id):
+        """Ask the admin: ✅ Send / 📌 Send+Pin / ❌ Cancel."""
+        old = self.pending_confirm.get(chat_id)
+        if old and old.get("prompt_id"):
+            self.edit_msg(chat_id, old["prompt_id"], "⚠️ Replaced by a newer message.")
+        total = len(self.load_users())
+        text = (
+            "📢 <b>Ready to broadcast</b>\n\n"
+            f"Send to <b>{total}</b> user(s)?\n\n"
+            "Choose how to send:"
+        )
+        markup = {"inline_keyboard": [
+            [{"text": "✅ Send", "callback_data": "bc_send"}],
+            [{"text": "📌 Send + Pin", "callback_data": "bc_pin"}],
+            [{"text": "❌ Cancel", "callback_data": "bc_cancel"}],
+        ]}
+        res = self.reply(chat_id, text, markup=markup)
+        self.pending_confirm[chat_id] = {
+            "prompt_id": (res.get("result") or {}).get("message_id"),
+            "message_id": message_id,
+            "from_chat_id": from_chat_id,
+        }
+
+    def broadcast_message(self, admin_chat_id, from_chat_id, message_id, pin=False):
+        """Copy one of the admin's messages to every user, then report + panel."""
+        users = self.load_users()
+        if not users:
+            self.reply(admin_chat_id, "Nobody to send to yet. 🙂")
+            self.send_panel(admin_chat_id)
             return
 
-        if cmd == "/stats":
+        sent = pinned = failed = 0
+        dead = []
+        for uid in sorted(users.keys()):
+            res = self.deliver(
+                "copyMessage",
+                chat_id=uid,
+                from_chat_id=from_chat_id,
+                message_id=message_id,
+            )
+            if res.get("ok"):
+                sent += 1
+                if pin:
+                    new_id = (res.get("result") or {}).get("message_id")
+                    if new_id and self.api_call("pinChatMessage", chat_id=uid,
+                                                message_id=new_id,
+                                                disable_notification=True).get("ok"):
+                        pinned += 1
+            else:
+                desc = (res.get("description") or "").lower()
+                if any(k in desc for k in ("blocked", "chat not found", "deactivated",
+                                           "initiated", "kicked")):
+                    dead.append(uid)   # unreachable user — drop them
+                else:
+                    failed += 1
+            time.sleep(SEND_DELAY)
+
+        if dead:
+            with self.lock:
+                users = self.load_users()
+                for uid in dead:
+                    users.pop(uid, None)
+                self.save_users(users)
+        report = f"📢 Broadcast sent to <b>{sent}</b> user(s)."
+        if pin:
+            report += f"\n📌 Pinned in <b>{pinned}</b> chat(s)."
+        if failed:
+            report += f"\n⚠️ {failed} failed (kept for next time)."
+        if dead:
+            report += f"\n🗑 Removed {len(dead)} user(s) who blocked the bot."
+        self.reply(admin_chat_id, report)
+        self.send_panel(admin_chat_id)
+        self.log(f"[broadcast] sent={sent} pinned={pinned} failed={failed} removed={len(dead)}")
+
+    def start_broadcast(self, chat_id, info, pin):
+        if info.get("prompt_id"):
+            self.api_call("deleteMessage", chat_id=chat_id, message_id=info["prompt_id"])
+        threading.Thread(
+            target=self.broadcast_message,
+            args=(chat_id, info.get("from_chat_id") or chat_id, info["message_id"]),
+            kwargs={"pin": pin},
+            daemon=True,
+        ).start()
+
+    # ── message / callback handling ─────────────────────────────────────────
+
+    def handle_callback(self, cbq):
+        """Button presses from the admin panel."""
+        data = cbq.get("data") or ""
+        msg = cbq.get("message") or {}
+        chat_id = msg.get("chat", {}).get("id")
+        message_id = msg.get("message_id")
+        user_id = cbq.get("from", {}).get("id")
+
+        if user_id not in ADMIN_IDS or chat_id is None:
+            self.api_call("answerCallbackQuery", callback_query_id=cbq.get("id", ""),
+                          text="Admin only 🔒")
+            return
+        toast = "✅ Backup sent to DM" if data == "backup" else ""
+        self.api_call("answerCallbackQuery", callback_query_id=cbq.get("id", ""),
+                      **({"text": toast} if toast else {}))
+
+        if data == "broadcast":
+            self.pending_broadcast.add(chat_id)
+            self.edit_msg(chat_id, message_id, self.broadcast_prompt_text(),
+                          self.cancel_markup())
+
+        elif data in ("cancel", "panel"):
+            self.pending_broadcast.discard(chat_id)
+            self.edit_msg(chat_id, message_id, self.panel_text(), self.panel_markup())
+
+        elif data == "backup":
+            self.run_backup(reason="manual")
+
+        elif data.startswith("stats:"):
             try:
-                page = max(1, int(arg)) if arg else 1
+                page = int(data.split(":", 1)[1])
             except ValueError:
                 page = 1
-            text_out, page, pages = stats_view(page)
-            reply(chat_id, text_out, markup=stats_markup(page, pages))
+            text, page, pages = self.stats_view(page)
+            self.edit_msg(chat_id, message_id, text, self.stats_markup(page, pages))
+
+        elif data in ("bc_send", "bc_pin"):
+            info = self.pending_confirm.pop(chat_id, None)
+            if info:
+                self.start_broadcast(chat_id, info, pin=(data == "bc_pin"))
+
+        elif data == "bc_cancel":
+            info = self.pending_confirm.pop(chat_id, None)
+            if info:
+                self.edit_msg(chat_id, info.get("prompt_id"), "❌ Broadcast cancelled.")
+
+    def handle_update(self, upd):
+        if "callback_query" in upd:
+            self.handle_callback(upd["callback_query"])
             return
 
-        if cmd == "/broadcast":
-            answered = msg.get("reply_to_message")
-            if answered:
-                stage_confirm(chat_id, answered["chat"]["id"], answered["message_id"])
-            else:
-                PENDING_BROADCAST.add(chat_id)
-                reply(chat_id, broadcast_prompt_text(), markup=cancel_markup())
+        msg = upd.get("message")
+        if not msg:
+            return
+        chat = msg.get("chat", {})
+        chat_id = chat.get("id")
+        sender = msg.get("from", {})
+        user_id = sender.get("id")
+        if chat_id is None or user_id is None:
             return
 
-        if chat_id in PENDING_BROADCAST:
-            # broadcast mode: stage this message for confirmation
-            PENDING_BROADCAST.discard(chat_id)
-            stage_confirm(chat_id, chat_id, msg["message_id"])
+        # ── admin ──
+        if user_id in ADMIN_IDS:
+            text = (msg.get("text") or msg.get("caption") or "").strip()
+            cmd, arg = "", ""
+            if text.startswith("/"):
+                parts = text.split(maxsplit=1)
+                cmd = parts[0].split("@", 1)[0].lower()
+                arg = parts[1].strip() if len(parts) > 1 else ""
+
+            if cmd in ("/start", "/panel"):
+                self.send_panel(chat_id)
+                return
+
+            if cmd == "/backup":
+                self.run_backup(reason="manual")
+                return
+
+            if cmd == "/stats":
+                try:
+                    page = max(1, int(arg)) if arg else 1
+                except ValueError:
+                    page = 1
+                text_out, page, pages = self.stats_view(page)
+                self.reply(chat_id, text_out, markup=self.stats_markup(page, pages))
+                return
+
+            if cmd == "/broadcast":
+                answered = msg.get("reply_to_message")
+                if answered:
+                    self.stage_confirm(chat_id, answered["chat"]["id"],
+                                       answered["message_id"])
+                else:
+                    self.pending_broadcast.add(chat_id)
+                    self.reply(chat_id, self.broadcast_prompt_text(),
+                               markup=self.cancel_markup())
+                return
+
+            if chat_id in self.pending_broadcast:
+                # broadcast mode: stage this message for confirmation
+                self.pending_broadcast.discard(chat_id)
+                self.stage_confirm(chat_id, chat_id, msg["message_id"])
+                return
+
+            if chat_id in self.pending_confirm:
+                # a newer message replaces the staged one
+                self.stage_confirm(chat_id, chat_id, msg["message_id"])
+                return
+
+            # any other admin text/command → just show the panel
+            self.send_panel(chat_id)
             return
 
-        if chat_id in PENDING_CONFIRM:
-            # a newer message replaces the staged one
-            stage_confirm(chat_id, chat_id, msg["message_id"])
-            return
+        # ── everyone else: random funny dead reply (+ remember them) ──
+        if chat.get("type") == "private":
+            self.track_user(chat_id, sender)
+        self.reply(chat_id, self.dead_reply_text(chat_id))
 
-        # any other admin text/command → just show the panel
-        send_panel(chat_id)
-        return
+    # ── lifecycle ───────────────────────────────────────────────────────────
 
-    # ── everyone else: fixed reply (+ remember them) ──
-    if chat.get("type") == "private":
-        track_user(chat_id, sender)
-    reply(chat_id, DEAD_REPLY)
+    def login(self):
+        me = self.api_call("getMe")
+        if not me.get("ok"):
+            print("❌ Telegram rejected a token:", me.get("description", "unknown error"),
+                  flush=True)
+            return False
+        self.username = me["result"].get("username", "?")
+        self.log("✅ Logged in")
+        return True
+
+    def run(self):
+        try:
+            self.restore_from_backup()
+        except Exception as e:
+            self.log("restore failed:", repr(e))
+        offset = 0
+        while True:
+            res = self.api_call(
+                "getUpdates",
+                offset=offset,
+                timeout=POLL_TIMEOUT,
+                allowed_updates=["message", "callback_query"],
+            )
+            if not res.get("ok"):
+                self.log("getUpdates failed:", res.get("description"), "— retrying in 3s")
+                time.sleep(3)
+                continue
+            for upd in res.get("result", []):
+                offset = upd["update_id"] + 1
+                try:
+                    self.handle_update(upd)
+                except Exception as e:
+                    self.log("Error handling update:", repr(e))
 
 
 # ── tiny web port (for PaaS health checks) ──────────────────────────────────
@@ -592,51 +751,45 @@ def start_web_port():
     try:
         server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        print(f"🌐 Health check port: {port}")
+        print(f"🌐 Health check port: {port}", flush=True)
     except Exception as e:
-        print("Web port not started:", e)
+        print("Web port not started:", e, flush=True)
 
 
-# ── main loop ────────────────────────────────────────────────────────────────
+# ── main ─────────────────────────────────────────────────────────────────────
 
 
 def main():
-    if not BOT_TOKEN:
+    if not BOT_TOKENS:
         sys.exit(
             "BOT_TOKEN is not set.\n"
-            "Add it as an environment variable (Coolify → Environment Variables, or\n"
-            "run: BOT_TOKEN=123456:ABC-DEF... python3 bot.py)."
+            "Add it as an environment variable (BOT_TOKEN, and BOT_TOKEN_2 for a\n"
+            "second bot), or run: BOT_TOKEN=123456:ABC-DEF... python3 bot.py"
         )
 
-    me = api_call("getMe")
-    if not me.get("ok"):
-        sys.exit("Telegram rejected the token: " + me.get("description", "unknown error"))
-    print(f"✅ Logged in as @{me['result'].get('username', '?')}")
+    bots = []
+    for i, token in enumerate(BOT_TOKENS):
+        bot_id = token.split(":", 1)[0]
+        # first bot keeps the original file name so existing data carries over
+        users_file = USERS_FILE if i == 0 else f"users_{bot_id}.json"
+        bot = Bot(token, users_file)
+        if bot.login():
+            bots.append(bot)
+    if not bots:
+        sys.exit("No bot could log in — check the tokens.")
 
     if ADMIN_IDS:
-        print("👑 Admins:", ", ".join(str(a) for a in sorted(ADMIN_IDS)))
-    restore_from_backup()
+        print("👑 Admins:", ", ".join(str(a) for a in sorted(ADMIN_IDS)), flush=True)
     start_web_port()
-    print("▶️  Bot is running — press Ctrl+C to stop.\n")
 
-    offset = 0
+    threads = []
+    for bot in bots:
+        t = threading.Thread(target=bot.run, name=bot.username, daemon=True)
+        t.start()
+        threads.append(t)
+    print(f"▶️  {len(bots)} bot(s) running — press Ctrl+C to stop.\n", flush=True)
     while True:
-        res = api_call(
-            "getUpdates",
-            offset=offset,
-            timeout=POLL_TIMEOUT,
-            allowed_updates=["message", "callback_query"],
-        )
-        if not res.get("ok"):
-            print("getUpdates failed:", res.get("description"), "— retrying in 3s")
-            time.sleep(3)
-            continue
-        for upd in res.get("result", []):
-            offset = upd["update_id"] + 1
-            try:
-                handle_update(upd)
-            except Exception as e:
-                print("Error handling update:", repr(e))
+        time.sleep(3600)
 
 
 if __name__ == "__main__":

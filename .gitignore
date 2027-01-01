@@ -5,3 +5,5 @@ subscribers.json.tmp
 __pycache__/
 *.pyc
 .env
+users_*.json
+users_*.json.tmp
