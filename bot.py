@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Telegram dead-bot redirect + button-based admin panel.
+"""Telegram dead-bot redirect + button admin panel + DM backup.
 
 • Any message from anyone except the admin → fixed reply:
     💀 This bot is dead.
     ➡️ Try this bot now: @Filterxguru_bot
-• Admin (default ID 5784080317) sends /start → admin panel with buttons:
-    📢 Broadcast  → then send any message → delivered to every user
-    👥 Users      → user list with ◀️ ▶️ page buttons
+• Admin panel (send /start): 📢 Broadcast · 👥 Users · 💾 Backup
+  - Broadcast: send a message, then confirm ✅ Send / 📌 Send+Pin / ❌ Cancel
+    ("Send+Pin" also pins the broadcast inside every user's chat)
+  - Users: user list with ◀️ ▶️ page buttons
+  - Backup: merged user data as users_backup.json in the admin's DM —
+    exactly ONE file stays (the old one is deleted). Auto-backup runs on
+    every new user; on startup the bot restores users from that backup
+    (container filesystems are wiped on redeploy).
 
 Environment variables:
   BOT_TOKEN   required — token from @BotFather
@@ -45,14 +50,18 @@ ADMIN_IDS = {
 DEAD_REPLY = "💀 This bot is dead.\n➡️ Try this bot now: @Filterxguru_bot"
 
 USERS_FILE = os.environ.get("USERS_FILE", "users.json")
+BACKUP_FILENAME = "users_backup.json"
 PAGE_SIZE = 50       # users shown per page
 POLL_TIMEOUT = 25    # seconds to long-poll for updates
-SEND_DELAY = 0.05    # ~20 msgs/sec, safely under Telegram's 30/sec limit
+SEND_DELAY = 0.05     # ~20 msgs/sec, safely under Telegram's 30/sec limit
 
 API = "https://api.telegram.org/bot" + BOT_TOKEN
 
-# chats where the next admin message is broadcast to everyone
+# admin chats waiting for the message to broadcast
 PENDING_BROADCAST = set()
+# admin chats with a staged broadcast awaiting ✅/📌/❌:
+# chat_id -> {"prompt_id", "message_id", "from_chat_id"}
+PENDING_CONFIRM = {}
 
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -104,7 +113,7 @@ def reply(chat_id, text, markup=None):
     )
 
 
-def edit_msg(chat_id, message_id, text, markup):
+def edit_msg(chat_id, message_id, text, markup=None):
     return api_call(
         "editMessageText",
         chat_id=chat_id,
@@ -112,7 +121,7 @@ def edit_msg(chat_id, message_id, text, markup):
         text=text,
         parse_mode="HTML",
         disable_web_page_preview=True,
-        reply_markup=markup,
+        **({"reply_markup": markup} if markup else {}),
     )
 
 
@@ -162,6 +171,7 @@ def track_user(chat_id, sender):
     }
     save_users(users)
     print(f"[user] {chat_id} ({sender.get('username') or sender.get('first_name') or '?'})")
+    run_backup(reason="new user")
 
 
 # ── admin panel (buttons) ───────────────────────────────────────────────────
@@ -178,7 +188,10 @@ def panel_text():
 def panel_markup():
     return {"inline_keyboard": [
         [{"text": "📢 Broadcast", "callback_data": "broadcast"}],
-        [{"text": "👥 Users", "callback_data": "stats:1"}],
+        [
+            {"text": "👥 Users", "callback_data": "stats:1"},
+            {"text": "💾 Backup", "callback_data": "backup"},
+        ],
     ]}
 
 
@@ -232,10 +245,158 @@ def stats_markup(page, pages):
     return {"inline_keyboard": keyboard}
 
 
+# ── backup (merged data as ONE pinned file in the admin's DM) ───────────────
+
+
+def send_document_json(chat_id, filename, payload, caption=""):
+    """Upload a JSON payload as a document (multipart/form-data)."""
+    boundary = "b0tBouNdArY" + str(time.time_ns())
+    content = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+    body = b""
+    for name, value in (("chat_id", str(chat_id)), ("caption", caption)):
+        if not value:
+            continue
+        body += (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n"
+        ).encode("utf-8")
+    body += (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+        f"Content-Type: application/json\r\n\r\n"
+    ).encode("utf-8") + content + b"\r\n"
+    body += f"--{boundary}--\r\n".encode("utf-8")
+
+    req = urllib.request.Request(
+        API + "/sendDocument",
+        data=body,
+        headers={"Content-Type": "multipart/form-data; boundary=" + boundary},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        try:
+            return json.loads(err.read().decode("utf-8"))
+        except Exception:
+            return {"ok": False, "description": str(err)}
+
+
+def download_json(file_id):
+    """Download a bot file and parse it as JSON (returns {} on any failure)."""
+    if not file_id:
+        return {}
+    res = api_call("getFile", file_id=file_id)
+    if not res.get("ok"):
+        return {}
+    path = (res.get("result") or {}).get("file_path", "")
+    url = "https://api.telegram.org/file/bot" + BOT_TOKEN + "/" + path
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        print("[backup] download failed:", e)
+        return {}
+
+
+def get_pinned_backup(admin_chat_id):
+    """Return (message_id, data) of the pinned users_backup.json, or (None, {})."""
+    res = api_call("getChat", chat_id=admin_chat_id)
+    if not res.get("ok"):
+        return None, {}
+    pin = (res.get("result") or {}).get("pinned_message") or {}
+    doc = pin.get("document") or {}
+    if doc.get("file_name") != BACKUP_FILENAME:
+        return None, {}          # not our backup — don't touch it
+    data = download_json(doc.get("file_id"))
+    if not isinstance(data, dict):
+        data = {}
+    return pin.get("message_id"), data
+
+
+def merge_users(*sources):
+    """Union of user dicts; newer sources win on non-empty values."""
+    merged = {}
+    for src in sources:
+        for uid, info in src.items():
+            try:
+                uid = int(uid)
+            except (TypeError, ValueError):
+                continue
+            combined = dict(merged.get(uid) or {})
+            new = info if isinstance(info, dict) else {}
+            combined.update({k: v for k, v in new.items() if v})
+            merged[uid] = combined
+    return merged
+
+
+def run_backup(reason=""):
+    """Merge pinned backup + current users → ONE file in each admin's DM."""
+    if not ADMIN_IDS:
+        return
+    current = load_users()
+    for admin in sorted(ADMIN_IDS):
+        old_msg_id, old_data = get_pinned_backup(admin)
+        merged = merge_users(old_data, current)
+        caption = f"💾 Users backup — {len(merged)} user(s)" + (f" · {reason}" if reason else "")
+        res = send_document_json(admin, BACKUP_FILENAME, merged, caption)
+        if not res.get("ok"):
+            print(f"[backup] failed for {admin}: {res.get('description')}")
+            continue
+        new_msg = (res.get("result") or {}).get("message_id")
+        if new_msg:
+            pin = api_call("pinChatMessage", chat_id=admin, message_id=new_msg,
+                           disable_notification=True)
+            if not pin.get("ok"):
+                print("[backup] pin failed:", pin.get("description"))
+        if old_msg_id and old_msg_id != new_msg:
+            api_call("deleteMessage", chat_id=admin, message_id=old_msg_id)
+        print(f"[backup] {admin}: {len(merged)} user(s) ({reason or 'auto'})")
+
+
+def restore_from_backup():
+    """On startup, bring back users from the pinned backup (redeploys wipe data)."""
+    if not ADMIN_IDS:
+        return
+    _, old = get_pinned_backup(sorted(ADMIN_IDS)[0])
+    if not old:
+        return
+    merged = merge_users(old, load_users())
+    if merged != load_users():
+        save_users(merged)
+        print(f"[backup] restored {len(merged)} user(s) from pinned backup")
+
+
 # ── broadcast ────────────────────────────────────────────────────────────────
 
 
-def broadcast_message(admin_chat_id, message_id):
+def stage_confirm(chat_id, from_chat_id, message_id):
+    """Ask the admin: ✅ Send / 📌 Send+Pin / ❌ Cancel."""
+    old = PENDING_CONFIRM.get(chat_id)
+    if old and old.get("prompt_id"):
+        # retire the previous prompt so it can't be confirmed later
+        edit_msg(chat_id, old["prompt_id"], "⚠️ Replaced by a newer message.")
+    total = len(load_users())
+    text = (
+        "📢 <b>Ready to broadcast</b>\n\n"
+        f"Send to <b>{total}</b> user(s)?\n\n"
+        "Choose how to send:"
+    )
+    markup = {"inline_keyboard": [
+        [{"text": "✅ Send", "callback_data": "bc_send"}],
+        [{"text": "📌 Send + Pin", "callback_data": "bc_pin"}],
+        [{"text": "❌ Cancel", "callback_data": "bc_cancel"}],
+    ]}
+    res = reply(chat_id, text, markup=markup)
+    PENDING_CONFIRM[chat_id] = {
+        "prompt_id": (res.get("result") or {}).get("message_id"),
+        "message_id": message_id,
+        "from_chat_id": from_chat_id,
+    }
+
+
+def broadcast_message(admin_chat_id, message_id, pin=False):
     """Copy one of the admin's messages to every user, then report + panel."""
     users = load_users()
     if not users:
@@ -243,7 +404,7 @@ def broadcast_message(admin_chat_id, message_id):
         send_panel(admin_chat_id)
         return
 
-    sent = removed = failed = 0
+    sent = pinned = removed = failed = 0
     for uid in sorted(users.keys()):
         res = deliver(
             "copyMessage",
@@ -253,6 +414,12 @@ def broadcast_message(admin_chat_id, message_id):
         )
         if res.get("ok"):
             sent += 1
+            if pin:
+                new_id = (res.get("result") or {}).get("message_id")
+                if new_id and api_call("pinChatMessage", chat_id=uid,
+                                       message_id=new_id,
+                                       disable_notification=True).get("ok"):
+                    pinned += 1
         else:
             desc = (res.get("description") or "").lower()
             if any(k in desc for k in ("blocked", "chat not found", "deactivated",
@@ -266,13 +433,15 @@ def broadcast_message(admin_chat_id, message_id):
     if removed:
         save_users(users)
     report = f"📢 Broadcast sent to <b>{sent}</b> user(s)."
+    if pin:
+        report += f"\n📌 Pinned in <b>{pinned}</b> chat(s)."
     if failed:
         report += f"\n⚠️ {failed} failed (kept for next time)."
     if removed:
         report += f"\n🗑 Removed {removed} user(s) who blocked the bot."
     reply(admin_chat_id, report)
     send_panel(admin_chat_id)
-    print(f"[broadcast] sent={sent} failed={failed} removed={removed}")
+    print(f"[broadcast] sent={sent} pinned={pinned} failed={failed} removed={removed}")
 
 
 # ── message / callback handling ──────────────────────────────────────────────
@@ -290,7 +459,9 @@ def handle_callback(cbq):
         api_call("answerCallbackQuery", callback_query_id=cbq.get("id", ""),
                  text="Admin only 🔒")
         return
-    api_call("answerCallbackQuery", callback_query_id=cbq.get("id", ""))
+    toast = "✅ Backup sent to DM" if data == "backup" else ""
+    api_call("answerCallbackQuery", callback_query_id=cbq.get("id", ""),
+             **({"text": toast} if toast else {}))
 
     if data == "broadcast":
         PENDING_BROADCAST.add(chat_id)
@@ -304,6 +475,9 @@ def handle_callback(cbq):
         PENDING_BROADCAST.discard(chat_id)
         edit_msg(chat_id, message_id, panel_text(), panel_markup())
 
+    elif data == "backup":
+        run_backup(reason="manual")
+
     elif data.startswith("stats:"):
         try:
             page = int(data.split(":", 1)[1])
@@ -311,6 +485,25 @@ def handle_callback(cbq):
             page = 1
         text, page, pages = stats_view(page)
         edit_msg(chat_id, message_id, text, stats_markup(page, pages))
+
+    elif data == "bc_send":
+        info = PENDING_CONFIRM.pop(chat_id, None)
+        if info:
+            if info.get("prompt_id"):
+                api_call("deleteMessage", chat_id=chat_id, message_id=info["prompt_id"])
+            broadcast_message(chat_id, info["message_id"], pin=False)
+
+    elif data == "bc_pin":
+        info = PENDING_CONFIRM.pop(chat_id, None)
+        if info:
+            if info.get("prompt_id"):
+                api_call("deleteMessage", chat_id=chat_id, message_id=info["prompt_id"])
+            broadcast_message(chat_id, info["message_id"], pin=True)
+
+    elif data == "bc_cancel":
+        info = PENDING_CONFIRM.pop(chat_id, None)
+        if info:
+            edit_msg(chat_id, info.get("prompt_id"), "❌ Broadcast cancelled.")
 
 
 def handle_update(upd):
@@ -352,17 +545,22 @@ def handle_update(upd):
 
         if cmd == "/broadcast":
             answered = msg.get("reply_to_message")
-            if answered:  # reply + /broadcast → broadcast that message
-                broadcast_message(chat_id, answered["message_id"])
-            else:         # no reply → enter broadcast mode
+            if answered:
+                stage_confirm(chat_id, answered["chat"]["id"], answered["message_id"])
+            else:
                 PENDING_BROADCAST.add(chat_id)
                 reply(chat_id, broadcast_prompt_text(), markup=cancel_markup())
             return
 
         if chat_id in PENDING_BROADCAST:
-            # broadcast mode: this message goes to everyone
+            # broadcast mode: stage this message for confirmation
             PENDING_BROADCAST.discard(chat_id)
-            broadcast_message(chat_id, msg["message_id"])
+            stage_confirm(chat_id, chat_id, msg["message_id"])
+            return
+
+        if chat_id in PENDING_CONFIRM:
+            # a newer message replaces the staged one
+            stage_confirm(chat_id, chat_id, msg["message_id"])
             return
 
         # any other admin text/command → just show the panel
@@ -417,6 +615,7 @@ def main():
 
     if ADMIN_IDS:
         print("👑 Admins:", ", ".join(str(a) for a in sorted(ADMIN_IDS)))
+    restore_from_backup()
     start_web_port()
     print("▶️  Bot is running — press Ctrl+C to stop.\n")
 
