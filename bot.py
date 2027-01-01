@@ -21,11 +21,18 @@ Environment variables:
   BOT_TOKEN_2  optional — token of a second bot (BOT_TOKEN_3 … also work)
   BOT_TOKENS   optional — extra tokens, comma-separated
   ADMIN_IDS    optional — comma-separated admin IDs (default: 5784080317)
-  PORT         optional — tiny HTTP port for PaaS health checks (default: 3000)
+  PORT         optional — HTTP port for health checks + webhooks (default: 3000)
+  PUBLIC_URL   optional — this app's public https URL (for bridge mode)
+  FORWARD_URL_<bot_id>  optional — force a forward target for a bot
+
+Bridge mode: if a bot is already attached to another service by webhook,
+this app takes the webhook over, handles every update itself AND forwards
+the raw update to that service, so both keep working on the same bot.
 
 Python 3.7+ standard library only — no dependencies.
 """
 
+import hashlib
 import html
 import json
 import os
@@ -116,6 +123,16 @@ POLL_TIMEOUT = 25    # seconds to long-poll for updates
 SEND_DELAY = 0.05    # ~20 msgs/sec, safely under Telegram's 30/sec limit
 
 REF_RE = re.compile(r"ref:(\S+)")
+FWD_RE = re.compile(r"fwd:(\S+)")
+
+# Public HTTPS address of this app (used for webhook "bridge" mode).
+PUBLIC_URL = (os.environ.get("PUBLIC_URL")
+              or "https://jjmkji-b2013b.92.4.67.188.sslip.io").rstrip("/")
+
+DEFAULT_ALLOWED_UPDATES = ["message", "callback_query"]
+
+# hook id -> Bot, for bots running in webhook (bridge) mode
+WEBHOOK_BOTS = {}
 
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -155,6 +172,14 @@ class Bot:
         self.pending_confirm = {}
         # chat_id -> index of the last dead reply sent (avoid repeats)
         self.last_dead = {}
+        # bridge mode: updates arrive by webhook and are also forwarded here
+        self.bot_id = token.split(":", 1)[0]
+        digest = hashlib.sha256(("hook:" + token).encode("utf-8")).hexdigest()
+        self.hook_id = digest[:24]
+        self.hook_secret = digest[24:56]
+        self.webhook_mode = False
+        self.forward_url = ""
+        self.allowed_updates = list(DEFAULT_ALLOWED_UPDATES)
 
     def log(self, *args):
         print(f"[@{self.username}]", *args, flush=True)
@@ -400,32 +425,45 @@ class Bot:
     # description of an admin-only "/backup" command — it survives redeploys
     # and needs no pinned message.
 
-    def get_backup_ref(self, admin):
+    def get_meta(self, admin):
+        """Read the admin-only command descriptions → {"backup": desc, "bridge": desc}."""
         res = self.api_call("getMyCommands",
                             scope={"type": "chat", "chat_id": admin})
-        for c in (res.get("result") or []):
-            if c.get("command") == "backup":
-                m = REF_RE.search(c.get("description") or "")
-                if m:
-                    file_id, _, msg_id = m.group(1).rpartition(":")
-                    try:
-                        return file_id, int(msg_id)
-                    except ValueError:
-                        return m.group(1), None
-        return None, None
+        return {c.get("command"): c.get("description") or ""
+                for c in (res.get("result") or [])}
+
+    def set_meta(self, admin, backup_ref=None, forward_url=None):
+        """Write the admin-only commands, keeping whatever is not being changed."""
+        meta = self.get_meta(admin)
+        backup_desc = meta.get("backup") or "💾 Backup now"
+        bridge_desc = meta.get("bridge") or ""
+        if backup_ref:
+            backup_desc = f"💾 Backup now · ref:{backup_ref}"
+        if forward_url is not None:
+            bridge_desc = f"🔁 Bridge status · fwd:{forward_url}" if forward_url else ""
+        commands = [
+            {"command": "start", "description": "👑 Admin panel"},
+            {"command": "backup", "description": backup_desc[:256]},
+        ]
+        if bridge_desc:
+            commands.append({"command": "bridge", "description": bridge_desc[:256]})
+        res = self.api_call("setMyCommands", commands=commands,
+                            scope={"type": "chat", "chat_id": admin})
+        if not res.get("ok"):
+            self.log("[meta] could not save:", res.get("description"))
+
+    def get_backup_ref(self, admin):
+        m = REF_RE.search(self.get_meta(admin).get("backup") or "")
+        if not m:
+            return None, None
+        file_id, _, msg_id = m.group(1).rpartition(":")
+        try:
+            return file_id, int(msg_id)
+        except ValueError:
+            return m.group(1), None
 
     def set_backup_ref(self, admin, file_id, msg_id):
-        desc = f"💾 Backup now · ref:{file_id}:{msg_id}"
-        res = self.api_call(
-            "setMyCommands",
-            commands=[
-                {"command": "start", "description": "👑 Admin panel"},
-                {"command": "backup", "description": desc[:256]},
-            ],
-            scope={"type": "chat", "chat_id": admin},
-        )
-        if not res.get("ok"):
-            self.log("[backup] could not save backup ref:", res.get("description"))
+        self.set_meta(admin, backup_ref=f"{file_id}:{msg_id}")
 
     def get_legacy_pinned_backup(self, admin):
         """Old versions pinned the backup — read it once so nothing is lost."""
@@ -655,6 +693,15 @@ class Bot:
                 self.run_backup(reason="manual")
                 return
 
+            if cmd == "/bridge":
+                if self.webhook_mode:
+                    status = ("🔁 <b>Bridge ON</b>\nEvery update is handled here AND "
+                              f"forwarded to:\n<code>{esc(self.forward_url or '—')}</code>")
+                else:
+                    status = "🔁 Bridge OFF — this bot uses normal polling."
+                self.reply(chat_id, status)
+                return
+
             if cmd == "/stats":
                 try:
                     page = max(1, int(arg)) if arg else 1
@@ -705,13 +752,93 @@ class Bot:
             return False
         self.username = me["result"].get("username", "?")
         self.log("✅ Logged in")
+        self.setup_bridge()
         return True
+
+    # ── bridge (bot already attached to another service by webhook) ─────────
+
+    def my_hook_url(self):
+        return f"{PUBLIC_URL}/tg/{self.hook_id}"
+
+    def setup_bridge(self):
+        """If this bot has a webhook to another service, take the webhook over
+        and forward every update to that service too, so both keep running."""
+        info = (self.api_call("getWebhookInfo").get("result") or {})
+        url = info.get("url") or ""
+        env_fwd = (os.environ.get(f"FORWARD_URL_{self.bot_id}") or "").strip()
+        admin = sorted(ADMIN_IDS)[0] if ADMIN_IDS else None
+
+        if url and not url.startswith(PUBLIC_URL):
+            # attached elsewhere → remember it as the forward target
+            self.forward_url = env_fwd or url
+            if info.get("allowed_updates"):
+                self.allowed_updates = list(info["allowed_updates"])
+            if admin:
+                self.set_meta(admin, forward_url=self.forward_url)
+        elif url.startswith(PUBLIC_URL):
+            # already bridged by an earlier deploy → read the saved target
+            fwd = env_fwd
+            if not fwd and admin:
+                m = FWD_RE.search(self.get_meta(admin).get("bridge") or "")
+                fwd = m.group(1) if m else ""
+            self.forward_url = fwd
+            if info.get("allowed_updates"):
+                self.allowed_updates = list(info["allowed_updates"])
+        elif env_fwd:
+            self.forward_url = env_fwd
+            self.allowed_updates = None
+        else:
+            return  # normal polling bot
+
+        params = dict(url=self.my_hook_url(), secret_token=self.hook_secret,
+                      max_connections=40)
+        if self.allowed_updates:
+            params["allowed_updates"] = self.allowed_updates
+        res = self.api_call("setWebhook", **params)
+        if not res.get("ok"):
+            self.log("❌ setWebhook failed:", res.get("description"),
+                     "— bridge not active")
+            return
+        self.webhook_mode = True
+        WEBHOOK_BOTS[self.hook_id] = self
+        self.log(f"🔁 Bridge ON → forwarding updates to {self.forward_url or '(none)'}")
+
+    def forward_raw(self, body):
+        if not self.forward_url:
+            return
+        req = urllib.request.Request(
+            self.forward_url, data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                r.read()
+        except urllib.error.HTTPError as e:
+            self.log("[bridge] forward got HTTP", e.code)
+        except Exception as e:
+            self.log("[bridge] forward failed:", e)
+
+    def handle_webhook(self, body):
+        threading.Thread(target=self.forward_raw, args=(body,), daemon=True).start()
+        try:
+            upd = json.loads(body.decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(upd, dict):
+            return
+        if "message" in upd or "callback_query" in upd:
+            try:
+                self.handle_update(upd)
+            except Exception as e:
+                self.log("Error handling update:", repr(e))
 
     def run(self):
         try:
             self.restore_from_backup()
         except Exception as e:
             self.log("restore failed:", repr(e))
+        if self.webhook_mode:
+            return  # updates arrive through the web port
         offset = 0
         while True:
             res = self.api_call(
@@ -745,6 +872,20 @@ def start_web_port():
             self.end_headers()
             self.wfile.write(b"Bot is running\n")
 
+        def do_POST(self):
+            parts = self.path.strip("/").split("/")
+            bot = WEBHOOK_BOTS.get(parts[1]) if len(parts) == 2 and parts[0] == "tg" else None
+            if not bot or self.headers.get("X-Telegram-Bot-Api-Secret-Token") != bot.hook_secret:
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+            threading.Thread(target=bot.handle_webhook, args=(body,), daemon=True).start()
+
         def log_message(self, *args):  # silence request logging
             pass
 
@@ -767,6 +908,7 @@ def main():
             "second bot), or run: BOT_TOKEN=123456:ABC-DEF... python3 bot.py"
         )
 
+    start_web_port()
     bots = []
     for i, token in enumerate(BOT_TOKENS):
         bot_id = token.split(":", 1)[0]
@@ -780,7 +922,6 @@ def main():
 
     if ADMIN_IDS:
         print("👑 Admins:", ", ".join(str(a) for a in sorted(ADMIN_IDS)), flush=True)
-    start_web_port()
 
     threads = []
     for bot in bots:
